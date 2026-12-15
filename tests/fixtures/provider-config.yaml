@@ -1,0 +1,20 @@
+# Minimal regression fixture for the old truncation bug.
+proxy-providers:
+  demo:
+    type: http
+    url: https://example.invalid/provider.yaml
+    interval: 86400
+mixed-port: 7890
+allow-lan: true
+proxies:
+  - name: DIRECT
+    type: direct
+proxy-groups:
+  - name: 默认
+    type: select
+    use:
+      - demo
+    proxies:
+      - DIRECT
+rules:
+  - MATCH,默认
