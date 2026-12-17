@@ -13,7 +13,7 @@
 ## 安装
 
 1. 先关闭旧的 Merlin Clash 插件，避免两个透明代理同时改写 iptables 和 DNS。
-2. 在软件中心使用离线安装上传 `mihomo-merlin.tar.gz`。
+2. 在软件中心使用离线安装上传 `mihomomerlin.tar.gz`。
 3. 打开软件中心的 Mihomo Merlin 页面，粘贴完整订阅地址并保存。
 4. 点击“更新订阅”，确认配置校验通过。
 5. 点击“重启并应用配置”，等待 provider 首次下载。
@@ -23,9 +23,8 @@
 
 ## 默认行为
 
-- RAX50 使用 ARMv7 32 位用户空间。Mihomo 压缩内核安装在 `/koolshare/mihomomerlin/bin32/mihomo.gz`，首次启动时展开到 `/tmp`，避免在闪存中保存 56MB 未压缩文件。
-- 首次启动需要 `/tmp` 约 56MB 可用空间来展开内核，RAX50 的内存通常可以满足这一需求。
-- 安装包约 22MB，安装后约占用 25MB。若软件中心提示 JFFS 空间不足，请先卸载旧插件释放空间，或把软件中心 JFFS 扩展到 USB 存储后再安装。
+- RAX50 使用 ARMv7 32 位用户空间。安装时将内核解压至 `/koolshare/mihomomerlin/bin32/mihomo`，减少运行时的内存盘占用。
+- 完整包约 29.4 MiB，内含 MetaCubeX 的 GeoSite.dat、GeoIP.dat 和 Country.mmdb。首次安装按解压后的内核、规则库和面板大小检查 JFFS，建议预留 90 MiB。
 - 默认关闭订阅中的 TUN，使用 TCP REDIRECT 和 DNS 劫持。RAX50 的内核为 4.1 系列，先用此模式更稳妥。
 - UDP TPROXY 默认关闭。启用前请确认固件加载了 `nf_tproxy_core` 和 `xt_TPROXY`。
 - 控制器默认端口为 9090，API 密钥在页面上显示。控制器绑定所有地址，但插件只向 LAN 接口加入放行规则。
@@ -33,14 +32,13 @@
 
 ## 构建
 
-工作区已经放入官方 `mihomo-linux-armv7-v1.19.35.gz`。在 Windows PowerShell 执行：
+工作区已经放入官方 `mihomo-linux-armv7-v1.19.35.gz`。在仓库根目录执行：
 
-```powershell
-Set-Location D:\work\codex
-.\build-mihomo-merlin.ps1
+```sh
+./build-package.sh
 ```
 
-生成文件为 `D:\work\codex\mihomo-merlin.tar.gz`。
+生成文件为 `mihomomerlin.tar.gz`。安装包根目录为 `mihomomerlin`，并包含软件中心要求的 `webs/Module_mihomomerlin.asp` 页面。
 
 如果要更新内核，把新的 ARMv7 gzip 文件替换为 `bin32/mihomo.gz`，并同步修改 `version`。RAX50 的实际架构仍应以路由器上 `uname -m` 的输出为准。
 

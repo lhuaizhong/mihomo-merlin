@@ -1,9 +1,16 @@
 #!/bin/sh
 
+PATH=/koolshare/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+export PATH
 set -u
 
 ROOT=/koolshare/mihomomerlin
-RAW="$ROOT/config.raw.yaml"
+# Only the service may commit a subscription after validation.
+if [ "${1:-}" != "--stage" ]; then
+    exec /bin/sh /koolshare/scripts/mihomomerlin_config.sh download
+fi
+umask 077
+RAW="$ROOT/run/subscription.new.yaml"
 TMP="/tmp/mihomomerlin-subscription.$$.yaml"
 URL=$(dbus get mihomomerlin_sub_url 2>/dev/null)
 
@@ -23,12 +30,12 @@ if [ -z "$URL" ]; then
 fi
 
 rm -f "$TMP"
-if command -v curl >/dev/null 2>&1; then
+if curl --version >/dev/null 2>&1; then
     curl --fail --location --silent --show-error \
         --connect-timeout 15 --max-time 180 \
         -A 'clash.meta' "$URL" -o "$TMP" >> "$ROOT/logs/plugin.log" 2>&1
     ret=$?
-elif command -v wget >/dev/null 2>&1; then
+elif which wget >/dev/null 2>&1; then
     wget -q -O "$TMP" --timeout=15 --user-agent='clash.meta' "$URL" >> "$ROOT/logs/plugin.log" 2>&1
     ret=$?
 else
@@ -51,7 +58,7 @@ if ! grep -qE '^(proxy-providers:|proxies:|mixed-port:|port:|allow-lan:)' "$TMP"
 fi
 
 mkdir -p "$ROOT"
-cp -f "$TMP" "$RAW"
+cp -f "$TMP" "$RAW" || exit 6
 chmod 600 "$RAW"
 log "订阅下载成功，大小 $(wc -c < "$RAW") 字节。"
 exit 0

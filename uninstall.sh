@@ -13,8 +13,15 @@ rm -f /koolshare/scripts/mihomomerlin_download.sh
 rm -f /koolshare/webs/Module_mihomomerlin.asp
 rm -f /koolshare/res/icon-mihomomerlin.png
 rm -f /tmp/upload/mihomomerlin.log /tmp/upload/mihomomerlin_core.log
+rm -f /koolshare/scripts/mihomomerlin_uninstall.sh /tmp/mihomomerlin-core
 rm -rf /koolshare/mihomomerlin
+dbus remove mihomomerlin_task
+dbus remove mihomomerlin_pid
+dbus remove mihomomerlin_last_log
+dbus remove softcenter_module_mihomomerlin_name
 
+dbus remove mihomomerlin_acl
+dbus remove mihomomerlin_proxy_group
 dbus remove mihomomerlin_enable
 dbus remove mihomomerlin_tun
 dbus remove mihomomerlin_udp

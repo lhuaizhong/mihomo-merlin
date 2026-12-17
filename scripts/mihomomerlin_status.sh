@@ -2,16 +2,26 @@
 
 ROOT=/koolshare/mihomomerlin
 PIDFILE="$ROOT/run/mihomo.pid"
-CORE="$ROOT/run/mihomo"
-CORE_LOG="$ROOT/logs/core.log"
+CORE="$ROOT/bin32/mihomo"
+PLUGIN_LOG="$ROOT/logs/plugin.log"
+
+owner=
+lock=/tmp/mihomomerlin-task.lock
+[ ! -r "$lock/pid" ] || read -r owner < "$lock/pid"
+case "$owner" in
+    ''|*[!0-9]*) dbus set mihomomerlin_task="" ;;
+    *)
+        if ! kill -0 "$owner" 2>/dev/null || ! grep -qE 'mihomomerlin_config[.]sh|[SN]99mihomomerlin[.]sh' "/proc/$owner/cmdline"; then
+            dbus set mihomomerlin_task=""
+        fi ;;
+esac
 
 pid=""
-[ -f "$PIDFILE" ] && pid=$(cat "$PIDFILE" 2>/dev/null)
+[ ! -s "$PIDFILE" ] || read -r pid < "$PIDFILE"
+case "$pid" in ''|*[!0-9]*|0|1) pid="" ;; esac
 
 running=0
-if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-    running=1
-elif command -v pidof >/dev/null 2>&1 && [ -n "$(pidof mihomo 2>/dev/null)" ]; then
+if [ -n "$pid" ] && [ "/proc/$pid/exe" -ef "$CORE" ] && kill -0 "$pid" 2>/dev/null; then
     running=1
 fi
 
@@ -23,14 +33,6 @@ else
     dbus set mihomomerlin_pid=""
 fi
 
-if [ -x "$CORE" ]; then
-    ver=$($CORE -v 2>/dev/null | head -n 1)
-    [ -n "$ver" ] && dbus set mihomomerlin_core_version="$ver"
-fi
-
-if [ -f "$CORE_LOG" ]; then
-    tail_line=$(tail -n 1 "$CORE_LOG" 2>/dev/null | tr '\r\n' '  ')
-    [ -n "$tail_line" ] && dbus set mihomomerlin_last_log="$tail_line"
-fi
-
+summary=$(grep '^\[[0-9]' "$PLUGIN_LOG" | tail -n 1 | tr -d '\042\134\r\n' | cut -c 1-180)
+dbus set mihomomerlin_last_log="$summary"
 exit 0

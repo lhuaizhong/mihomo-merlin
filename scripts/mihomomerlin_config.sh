@@ -3,13 +3,28 @@
 # Main service script. It is usable from the software-center API as well as
 # from the S/N init.d symlinks created by install.sh.
 
+request_id=
+case "${1:-}" in
+    ''|*[!0-9]*) ;;
+    *)
+        . /koolshare/scripts/base.sh
+        request_id=$1
+        ;;
+esac
+PATH=/koolshare/bin:/usr/sbin:/usr/bin:/sbin:/bin:$PATH
+export PATH
 set -u
 
+# Bound Go heap growth on 32-bit routers and release reclaimed pages promptly.
+export GOMEMLIMIT=64MiB GOGC=25 GOMAXPROCS=2 GODEBUG=madvdontneed=1
 ROOT=/koolshare/mihomomerlin
-BIN_GZ="$ROOT/bin32/mihomo.gz"
-BIN="$ROOT/run/mihomo"
+BIN="$ROOT/bin32/mihomo"
 CONFIG="$ROOT/config.yaml"
 RAW="$ROOT/config.raw.yaml"
+STAGED="$ROOT/run/subscription.new.yaml"
+CANDIDATE="$ROOT/run/config.new.yaml"
+VALIDATION="$ROOT/run/validate.log"
+resume_core=0
 PIDFILE="$ROOT/run/mihomo.pid"
 PLUGIN_LOG="$ROOT/logs/plugin.log"
 CORE_LOG="$ROOT/logs/core.log"
@@ -18,6 +33,8 @@ LAN_IF=$(nvram get lan_ifname 2>/dev/null)
 
 mkdir -p "$ROOT/run" "$ROOT/logs" "$ROOT/providers" "$ROOT/ruleset"
 touch "$PLUGIN_LOG" "$CORE_LOG"
+ln -sf "$PLUGIN_LOG" /tmp/upload/mihomomerlin.log
+ln -sf "$CORE_LOG" /tmp/upload/mihomomerlin_core.log
 
 log() {
     echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*" | tee -a "$PLUGIN_LOG"
@@ -55,6 +72,59 @@ remove_tun_block() {
         in_tun && /^[^[:space:]#]/ { in_tun=0 }
         !in_tun { print }
     ' "$1"
+}
+
+# Entries are comma-separated IPv4:policy pairs. Only validated addresses reach iptables.
+access_rules() {
+    acl=$(dbus get mihomomerlin_acl)
+    [ -n "$acl" ] || return 0
+    printf '%s\n' "$acl" | awk -F, '
+        { for (i=1; i<=NF; i++) {
+            if (split($i, pair, ":") != 2 || pair[2] !~ /^(direct|proxy)$/) exit 1
+            if (split(pair[1], octet, /[.]/) != 4 || seen[pair[1]]++) exit 1
+            for (j=1; j<=4; j++)
+                if (octet[j] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || octet[j]+0 > 255) exit 1
+            print pair[1], pair[2]
+        } }
+    '
+}
+
+apply_access_rules() {
+    entries=$(access_rules) || return 1
+    group=$(dbus get mihomomerlin_proxy_group)
+    group=${group:-自动选择}
+    case "$group" in
+        DIRECT|REJECT|PASS|COMPATIBLE|*','*|*'"'*|*'\'*|*':'*|*'#'*|*'{'*|*'}'*) return 1 ;;
+    esac
+    [ "$(printf '%s' "$group" | tr -d '[:cntrl:]')" = "$group" ] || return 1
+    entries=$(printf '%s' "$entries" | tr '\n' ',')
+    awk -v entries="$entries" -v group="$group" '
+        BEGIN {
+            n=split(entries, rows, ",")
+            for(i=1;i<=n;i++){
+                split(rows[i], pair, " ")
+                if(pair[2]=="proxy") ip[++count]=pair[1]
+            }
+        }
+        /# mihomomerlin-acl$/ { next }
+        /^mode:/ && count { print "mode: rule"; next }
+        /^rules:[[:space:]]*(#.*)?$/ && count {
+            print
+            pending=1
+            next
+        }
+        pending && /^[^[:space:]#-]/ { exit 1 }
+        pending && /^[[:space:]]*-/ {
+            match($0,/^[[:space:]]*/)
+            indent=substr($0,1,RLENGTH)
+            for(i=1;i<=count;i++)
+                print indent "- \"SRC-IP-CIDR," ip[i] "/32," group "\" # mihomomerlin-acl"
+            pending=0
+            inserted=1
+        }
+        { print }
+        END { if(count && !inserted) exit 1 }
+    ' "$1" > "$2"
 }
 
 normalize_config() {
@@ -133,56 +203,30 @@ dns:
 EOF
     fi
 
-    if [ -f "$CONFIG" ]; then
-        cp -f "$CONFIG" "$CONFIG.bak"
+    if ! apply_access_rules "$temp2" "$temp3"; then
+        dbus set mihomomerlin_last_error="请检查访问控制 IP、代理组和订阅 rules 列表"
+        rm -f "$temp1" "$temp2" "$temp3"
+        return 1
     fi
-    mv -f "$temp2" "$CONFIG"
-    chmod 600 "$CONFIG"
+    mv -f "$temp3" "$temp2" || return 1
     rm -f "$temp1"
+    mv -f "$temp2" "$CANDIDATE" && chmod 600 "$CANDIDATE"
+}
+
+commit_config() {
+    if [ -s "$CONFIG" ]; then
+        cp -f "$CONFIG" "$CONFIG.bak" || return 1
+    fi
+    mv -f "$CANDIDATE" "$CONFIG" || return 1
+    if [ -s "$STAGED" ] && ! mv -f "$STAGED" "$RAW"; then
+        if [ -s "$CONFIG.bak" ]; then
+            mv -f "$CONFIG.bak" "$CONFIG"
+        else
+            rm -f "$CONFIG"
+        fi
+        return 1
+    fi
     dbus set mihomomerlin_config_mtime="$(date '+%Y-%m-%d %H:%M:%S')"
-}
-
-prepare_config() {
-    if [ ! -s "$RAW" ] && [ ! -s "$CONFIG" ]; then
-        log "没有配置文件，请先设置订阅地址并点击更新订阅。"
-        return 1
-    fi
-    if [ -s "$RAW" ]; then
-        normalize_config "$RAW"
-    else
-        normalize_config "$CONFIG"
-    fi
-    return 0
-}
-
-extract_core() {
-    if [ -x "$BIN" ]; then
-        return 0
-    fi
-    if [ ! -s "$BIN_GZ" ]; then
-        log "缺少 Mihomo ARMv7 压缩内核。"
-        return 1
-    fi
-    temp_bin="/tmp/mihomomerlin-core.$$"
-    rm -f "$temp_bin"
-    if command -v gzip >/dev/null 2>&1; then
-        gzip -dc "$BIN_GZ" > "$temp_bin" 2>> "$PLUGIN_LOG"
-    elif command -v zcat >/dev/null 2>&1; then
-        zcat "$BIN_GZ" > "$temp_bin" 2>> "$PLUGIN_LOG"
-    elif command -v busybox >/dev/null 2>&1; then
-        busybox gzip -dc "$BIN_GZ" > "$temp_bin" 2>> "$PLUGIN_LOG"
-    else
-        log "系统中没有 gzip/zcat，无法展开 Mihomo 内核。"
-        return 1
-    fi
-    if [ ! -s "$temp_bin" ]; then
-        log "展开 Mihomo 内核失败。"
-        rm -f "$temp_bin"
-        return 1
-    fi
-    chmod 755 "$temp_bin"
-    mv -f "$temp_bin" "$BIN"
-    return 0
 }
 
 delete_rule() {
@@ -196,6 +240,7 @@ remove_firewall() {
     # delete is harmless on BusyBox iptables and handles a changed LAN IF.
     for iface in "$LAN_IF" br0 br1 br2; do
         [ -n "$iface" ] || continue
+        iptables -t nat -D PREROUTING -i "$iface" -j MIHOMOMERLIN 2>/dev/null
         iptables -t nat -D PREROUTING -i "$iface" -p tcp -j MIHOMOMERLIN 2>/dev/null
         for dns_port in "$DNS_PORT" "$APPLIED_DNS_PORT"; do
             iptables -t nat -D PREROUTING -i "$iface" -p udp --dport 53 -j REDIRECT --to-ports "$dns_port" 2>/dev/null
@@ -210,8 +255,11 @@ remove_firewall() {
     iptables -t nat -X MIHOMOMERLIN 2>/dev/null
     iptables -t mangle -F MIHOMOMERLIN_UDP 2>/dev/null
     iptables -t mangle -X MIHOMOMERLIN_UDP 2>/dev/null
-    ip rule del fwmark 1 table 100 2>/dev/null
-    ip route flush table 100 2>/dev/null
+    if [ "$(dbus get mihomomerlin_udp_active)" = 1 ]; then
+        ip rule del fwmark 1 table 100 2>/dev/null
+        ip route del local 0.0.0.0/0 dev lo table 100 2>/dev/null
+        dbus remove mihomomerlin_udp_active
+    fi
 }
 
 add_controller_rule() {
@@ -219,10 +267,17 @@ add_controller_rule() {
 }
 
 add_firewall() {
+    entries=$(access_rules) || return 1
     remove_firewall
-
-    iptables -t nat -N MIHOMOMERLIN 2>/dev/null
-    iptables -t nat -F MIHOMOMERLIN 2>/dev/null
+    iptables -t nat -N MIHOMOMERLIN 2>/dev/null || return 1
+    printf '%s\n' "$entries" | while read -r ip policy; do
+        if [ "$policy" = direct ]; then
+            iptables -t nat -A MIHOMOMERLIN -s "$ip/32" -j RETURN || exit 1
+        fi
+    done || return 1
+    for proto in tcp udp; do
+        iptables -t nat -A MIHOMOMERLIN -p "$proto" --dport 53 -j REDIRECT --to-ports "$DNS_PORT" || return 1
+    done
     # Keep router/LAN/multicast destinations direct. This prevents the
     # transparent rule from looping traffic addressed to the router itself.
     for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 \
@@ -231,13 +286,17 @@ add_firewall() {
         iptables -t nat -A MIHOMOMERLIN -d "$net" -j RETURN 2>/dev/null
     done
     iptables -t nat -A MIHOMOMERLIN -p tcp -j REDIRECT --to-ports "$REDIR_PORT" 2>/dev/null
-    iptables -t nat -I PREROUTING -i "$LAN_IF" -p tcp -j MIHOMOMERLIN 2>/dev/null
-    iptables -t nat -I PREROUTING -i "$LAN_IF" -p udp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" 2>/dev/null
-    iptables -t nat -I PREROUTING -i "$LAN_IF" -p tcp --dport 53 -j REDIRECT --to-ports "$DNS_PORT" 2>/dev/null
+    iptables -t nat -I PREROUTING -i "$LAN_IF" -j MIHOMOMERLIN || return 1
 
     if [ "$(dbus get mihomomerlin_udp 2>/dev/null)" = "1" ]; then
         iptables -t mangle -N MIHOMOMERLIN_UDP 2>/dev/null
         iptables -t mangle -F MIHOMOMERLIN_UDP 2>/dev/null
+        printf '%s\n' "$entries" | while read -r ip policy; do
+            if [ "$policy" = direct ]; then
+                iptables -t mangle -A MIHOMOMERLIN_UDP -s "$ip/32" -j RETURN || exit 1
+            fi
+        done || return 1
+        iptables -t mangle -A MIHOMOMERLIN_UDP -p udp --dport 53 -j RETURN || return 1
         for net in 0.0.0.0/8 10.0.0.0/8 100.64.0.0/10 127.0.0.0/8 \
             169.254.0.0/16 172.16.0.0/12 192.168.0.0/16 \
             224.0.0.0/4 240.0.0.0/4; do
@@ -246,6 +305,7 @@ add_firewall() {
         iptables -t mangle -A MIHOMOMERLIN_UDP -p udp -j TPROXY \
             --on-port "$TPROXY_PORT" --tproxy-mark 1 2>/dev/null
         if [ "$?" -eq 0 ]; then
+            dbus set mihomomerlin_udp_active=1
             ip rule add fwmark 1 table 100 2>/dev/null
             ip route add local 0.0.0.0/0 dev lo table 100 2>/dev/null
             iptables -t mangle -I PREROUTING -i "$LAN_IF" -p udp -j MIHOMOMERLIN_UDP 2>/dev/null
@@ -261,38 +321,105 @@ add_firewall() {
     dbus set mihomomerlin_applied_api_port="$API_PORT"
 }
 
+core_alive() {
+    case "$pid" in ''|*[!0-9]*|0|1) return 1 ;; esac
+    [ "/proc/$pid/exe" -ef "$BIN" ] && kill -0 "$pid" 2>/dev/null
+}
+
 stop_process() {
-    pid=""
-    [ -f "$PIDFILE" ] && pid=$(cat "$PIDFILE" 2>/dev/null)
-    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
-        kill "$pid" 2>/dev/null
+    pid=
+    if [ -s "$PIDFILE" ]; then
+        read -r pid < "$PIDFILE"
+    fi
+    if core_alive; then
+        kill -TERM "$pid" 2>/dev/null
         i=0
-        while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 20 ]; do
+        while core_alive && [ "$i" -lt 8 ]; do
             sleep 1
             i=$((i + 1))
         done
-        kill -9 "$pid" 2>/dev/null
+        if core_alive; then
+            kill -KILL "$pid" 2>/dev/null
+            sleep 1
+        fi
+        if core_alive; then
+            dbus set mihomomerlin_last_error="内核仍在运行，请重试停止"
+            return 1
+        fi
     fi
     rm -f "$PIDFILE"
 }
 
+# Keep existing firewall rules during a short validation pause.
+# Restart the previous configuration before publishing a pending update.
+resume_previous() {
+    [ "$resume_core" = 1 ] || return 0
+    resume_core=0
+    if ! launch_core; then
+        remove_firewall
+        dbus set mihomomerlin_last_error="原服务恢复失败，请查看内核日志"
+        return 1
+    fi
+}
+
+test_candidate() {
+    GOMAXPROCS=1 GOMEMLIMIT=32MiB GOGC=15 "$BIN" -t -d "$ROOT" -f "$CANDIDATE" > "$VALIDATION" 2>&1
+}
+
+memory_error() {
+    grep -qiE 'out of memory|cannot allocate memory|failed to allocate' "$VALIDATION"
+}
+
+prepare_config() {
+    umask 077
+    rm -f "$STAGED" "$CANDIDATE" || return 1
+    if [ "$1" = download ] || { [ ! -s "$RAW" ] && [ ! -s "$CONFIG" ]; }; then
+        /koolshare/scripts/mihomomerlin_download.sh --stage || return 1
+        normalize_config "$STAGED" || return 1
+    elif [ -s "$RAW" ]; then
+        normalize_config "$RAW" || return 1
+    else
+        normalize_config "$CONFIG" || return 1
+    fi
+    [ -x "$BIN" ] && [ -s "$CANDIDATE" ] || return 1
+    valid=0
+    if test_candidate; then
+        valid=1
+    elif memory_error && [ -s "$PIDFILE" ] && [ -s "$CONFIG" ]; then
+        read -r pid < "$PIDFILE"
+        if core_alive; then
+            log "并行校验内存不足，暂停本插件内核后重试。"
+            stop_process || return 1
+            resume_core=1
+            if test_candidate; then valid=1; fi
+        fi
+    fi
+    if [ "$valid" != 1 ]; then
+        resume_previous || return 1
+        reason="配置校验失败"
+        if memory_error; then reason="配置校验内存不足"; fi
+        log "${reason}，未替换配置。"
+        dbus set mihomomerlin_last_error="$reason"
+        return 1
+    fi
+    if [ "$1" != start ]; then resume_previous || return 1; fi
+    commit_config || return 1
+}
+
 start_service() {
-    if ! prepare_config; then
+    prepare_config start || return 1
+    stop_process || return 1
+    resume_core=0
+    launch_core || return 1
+    dbus set mihomomerlin_enable=1
+    if ! add_firewall; then
+        remove_firewall
+        dbus set mihomomerlin_last_error="访问控制加载失败，请检查防火墙"
         return 1
     fi
-    if ! extract_core; then
-        return 1
-    fi
+}
 
-    "$BIN" -t -d "$ROOT" -f "$CONFIG" > "$ROOT/run/validate.log" 2>&1
-    if [ "$?" -ne 0 ]; then
-        log "Mihomo 配置校验失败，请查看 $ROOT/run/validate.log。"
-        cat "$ROOT/run/validate.log" >> "$PLUGIN_LOG"
-        dbus set mihomomerlin_last_error="配置校验失败"
-        return 1
-    fi
-
-    stop_process
+launch_core() {
     log "启动 Mihomo，配置文件为 $CONFIG。"
     export HOME="$ROOT"
     "$BIN" -d "$ROOT" -f "$CONFIG" >> "$CORE_LOG" 2>&1 &
@@ -303,12 +430,9 @@ start_service() {
         log "Mihomo 启动失败。"
         dbus set mihomomerlin_enable=0
         dbus set mihomomerlin_state=stopped
-        error_tail=$(tail -n 5 "$CORE_LOG" 2>/dev/null | tr '\r\n' ' ')
-        dbus set mihomomerlin_last_error="$error_tail"
+        dbus set mihomomerlin_last_error="内核启动失败，请查看内核日志"
         return 1
     fi
-    dbus set mihomomerlin_enable=1
-    add_firewall
     dbus set mihomomerlin_state=running
     dbus set mihomomerlin_pid="$pid"
     log "Mihomo 启动成功，PID $pid。"
@@ -316,40 +440,94 @@ start_service() {
 }
 
 stop_service() {
+    dbus set mihomomerlin_enable=0 || return 1
+    stop_process || return 1
     remove_firewall
-    stop_process
-    dbus set mihomomerlin_enable=0
     dbus set mihomomerlin_state=stopped
     dbus set mihomomerlin_pid=""
     log "Mihomo 已停止。"
 }
 
 download_service() {
-    if ! /koolshare/scripts/mihomomerlin_download.sh; then
-        return 1
-    fi
-    normalize_config "$RAW"
-    if ! extract_core; then
-        log "订阅已下载，但无法展开 Mihomo 内核。"
-        return 1
-    fi
-    "$BIN" -t -d "$ROOT" -f "$CONFIG" > "$ROOT/run/validate.log" 2>&1
-    if [ "$?" -ne 0 ]; then
-        log "订阅已下载，但 Mihomo 校验失败，保留旧配置。"
-        cat "$ROOT/run/validate.log" >> "$PLUGIN_LOG"
-        [ -f "$CONFIG.bak" ] && cp -f "$CONFIG.bak" "$CONFIG"
-        dbus set mihomomerlin_last_error="订阅配置校验失败"
-        return 1
-    fi
-    log "订阅配置校验通过。"
-    return 0
+    prepare_config download || return 1
+    log "订阅配置校验通过，已保存。"
 }
 
 status_service() {
     /koolshare/scripts/mihomomerlin_status.sh >/dev/null 2>&1
 }
 
+# The task name is persistent in dbus, but its owner only lives for this boot.
+lock=/tmp/mihomomerlin-task.lock
+acquire_task() {
+    if ! mkdir "$lock" 2>/dev/null; then
+        owner=
+        if [ -r "$lock/pid" ]; then
+            read -r owner < "$lock/pid"
+        else
+            sleep 1
+            [ ! -r "$lock/pid" ] || return 1
+        fi
+        case "$owner" in
+            ''|*[!0-9]*) ;;
+            *) if kill -0 "$owner" 2>/dev/null && grep -qE 'mihomomerlin_config[.]sh|[SN]99mihomomerlin[.]sh' "/proc/$owner/cmdline"; then
+                   return 1
+               fi ;;
+        esac
+        rm -f "$lock/pid"
+        rmdir "$lock" 2>/dev/null && mkdir "$lock" 2>/dev/null || return 1
+    fi
+    echo "$$" > "$lock/pid" || return 1
+    trap 'resume_previous; rm -f "$STAGED" "$CANDIDATE"; dbus set mihomomerlin_task=""; rm -f "$lock/pid"; rmdir "$lock"' EXIT
+    trap 'exit 1' HUP INT TERM
+}
+
+# httpdb passes the request ID first and the UI operation second.
+if [ -n "$request_id" ]; then
+    operation=${2:-}
+    case "$operation" in
+        status|probe) status_service; http_response "$request_id"; exit 0 ;;
+        start|restart|stop|download) ;;
+        *) http_response "invalid"; exit 2 ;;
+    esac
+    if ! acquire_task; then
+        http_response "busy"
+        exit 1
+    fi
+    if [ "$operation" = stop ]; then
+        dbus set mihomomerlin_enable=0 || exit 1
+    fi
+    dbus set mihomomerlin_task="$operation"
+    dbus set mihomomerlin_last_error=""
+    http_response "$request_id"
+    exec >/dev/null 2>> "$PLUGIN_LOG"
+    case "$operation" in
+        start|restart) start_service ;;
+        stop) stop_service ;;
+        download) download_service ;;
+    esac
+    result=$?
+    if [ "$result" -ne 0 ] && [ -z "$(dbus get mihomomerlin_last_error)" ]; then
+        dbus set mihomomerlin_last_error="操作失败，请查看插件日志"
+    fi
+    status_service
+    exit "$result"
+fi
+
 ACTION=${1:-start}
+case "$ACTION" in
+    start|stop|restart|reload|download|update|prepare)
+        acquire_task || exit 1
+        dbus set mihomomerlin_task="$ACTION"
+        if [ "$ACTION" = start ] && [ -s "$PIDFILE" ]; then
+            read -r pid < "$PIDFILE"
+            if core_alive; then
+                status_service
+                exit 0
+            fi
+        fi
+        ;;
+esac
 case "$ACTION" in
     start)
         if [ "$(dbus get mihomomerlin_enable 2>/dev/null)" = "1" ]; then
@@ -368,7 +546,7 @@ case "$ACTION" in
         download_service
         ;;
     prepare)
-        prepare_config
+        prepare_config prepare
         ;;
     status)
         status_service
